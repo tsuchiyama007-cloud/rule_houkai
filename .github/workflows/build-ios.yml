@@ -1,0 +1,145 @@
+# iPhone 版を作る（macOS のマシンで実行）。
+#
+# 実行方法：GitHub の Actions タブ → 「Build iOS」→「Run workflow」。
+#
+# 1. simulator：誰でも作れる「シミュレーター用」ビルド（署名不要）。Mac の Xcode シミュレーターで動かせる。
+# 2. device：実機・TestFlight 用の署名済み IPA。Apple Developer Program（有料）の署名情報を
+#    Secrets に登録したときだけ実行する。登録方法は README の「iPhone 版の署名」を参照。
+#      IOS_CERTIFICATE_P12_BASE64 / IOS_CERTIFICATE_PASSWORD / IOS_PROVISIONING_PROFILE_BASE64 / IOS_TEAM_ID
+#    さらに次の 3 つがあれば TestFlight へ自動アップロードする：
+#      APPSTORE_API_KEY_ID / APPSTORE_API_ISSUER_ID / APPSTORE_API_KEY_P8_BASE64
+name: Build iOS
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  simulator:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      APP_BUILD_NUMBER: ${{ github.run_number }}
+      EXPO_PUBLIC_RANKING_URL: ${{ vars.RANKING_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck && npm test
+      - name: Generate native project (and install CocoaPods)
+        run: npx expo prebuild --platform ios --clean
+      - name: Build for simulator
+        run: |
+          WS=$(ls -d ios/*.xcworkspace | head -1); SCHEME=$(basename "$WS" .xcworkspace)
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO | tail -50
+          APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
+          ditto -c -k --keepParent "$APP" rule-houkai-simulator.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rule-houkai-ios-simulator
+          path: rule-houkai-simulator.zip
+
+  device:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+      P12_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+      PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+      TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+      ASC_KEY_BASE64: ${{ secrets.APPSTORE_API_KEY_P8_BASE64 }}
+      APP_BUILD_NUMBER: ${{ github.run_number }}
+      EXPO_PUBLIC_RANKING_URL: ${{ vars.RANKING_URL }}
+    steps:
+      - name: Check signing secrets
+        id: check
+        run: |
+          if [ -n "$P12_BASE64" ] && [ -n "$PROFILE_BASE64" ] && [ -n "$TEAM_ID" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::iPhone 実機用の署名情報が未登録のため、署名済み IPA は作りません（シミュレーター用は simulator ジョブで作成）"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.ok == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.ok == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - if: steps.check.outputs.ok == 'true'
+        run: npm ci
+      - name: Generate native project
+        if: steps.check.outputs.ok == 'true'
+        run: npx expo prebuild --platform ios --clean
+
+      - name: Install certificate and profile
+        if: steps.check.outputs.ok == 'true'
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"; KC_PW=$(uuidgen)
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PW" "$KC" >/dev/null
+          security list-keychain -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          echo "$PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
+          NAME=$(/usr/libexec/PlistBuddy -c 'Print Name' "$RUNNER_TEMP/profile.plist")
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp "$RUNNER_TEMP/profile.mobileprovision" ~/Library/MobileDevice/Provisioning\ Profiles/"$UUID".mobileprovision
+          # 配布方法：プロファイルにデバイス一覧があれば ad-hoc、無ければ app-store
+          if /usr/libexec/PlistBuddy -c 'Print ProvisionedDevices' "$RUNNER_TEMP/profile.plist" >/dev/null 2>&1; then METHOD=release-testing; else METHOD=app-store-connect; fi
+          echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "EXPORT_METHOD=$METHOD" >> "$GITHUB_ENV"
+
+      - name: Archive and export IPA
+        if: steps.check.outputs.ok == 'true'
+        run: |
+          WS=$(ls -d ios/*.xcworkspace | head -1); SCHEME=$(basename "$WS" .xcworkspace)
+          BUNDLE_ID=$(node -p "require('./app.json').expo.ios.bundleIdentifier")
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/app.xcarchive archive \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" | tail -50
+          cat > build/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>${EXPORT_METHOD}</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key><dict><key>${BUNDLE_ID}</key><string>${PROFILE_NAME}</string></dict>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath build/app.xcarchive \
+            -exportOptionsPlist build/ExportOptions.plist -exportPath build/ipa | tail -20
+          ls build/ipa
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.ok == 'true'
+        with:
+          name: rule-houkai-ipa
+          path: build/ipa/*.ipa
+
+      - name: Upload to TestFlight
+        if: steps.check.outputs.ok == 'true' && env.ASC_KEY_ID != '' && env.EXPORT_METHOD == 'app-store-connect'
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$ASC_KEY_BASE64" | base64 --decode > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          xcrun altool --upload-app -t ios -f build/ipa/*.ipa --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Clean up keychain
+        if: always() && steps.check.outputs.ok == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
