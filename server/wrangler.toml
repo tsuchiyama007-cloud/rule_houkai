@@ -1,0 +1,19 @@
+# Cloudflare Workers の設定（オンラインランキング）
+# 手順は server/README.md
+name = "rule-houkai-ranking"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "rule-houkai"
+# npx wrangler d1 create rule-houkai を実行すると表示される database_id をここに貼る
+database_id = "ここに database_id を貼る"
+
+# 毎日 日本時間 4 時（UTC 19 時）に、古いデイリーのリプレイを消して容量を空ける
+[triggers]
+crons = ["0 19 * * *"]
+
+[vars]
+# "1" にすると、デイリーの記録をサーバーで再生して確かめる（CPU 時間が必要。有料プラン向け）
+VERIFY_REPLAY = "0"
