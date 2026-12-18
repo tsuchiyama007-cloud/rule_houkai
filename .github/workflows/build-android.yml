@@ -1,0 +1,80 @@
+# Android 版（APK と AAB）を作る。
+#
+# 実行方法：GitHub の Actions タブ → 「Build Android」→「Run workflow」。
+#   v1.0.0 のようなタグを push したときも自動で実行する。
+# できたファイルは、実行結果の画面下「Artifacts」からダウンロードできる。
+#   - rule-houkai-apk：スマホに直接入れて試せる APK
+#   - rule-houkai-aab：Google Play に提出する AAB
+#
+# 署名：Secrets に下の 4 つがあればリリース鍵で署名する（Google Play に出せる）。
+#   ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD
+#   無ければデバッグ鍵で署名する（試すことはできるが、ストアには出せない）。作り方は README を参照。
+name: Build Android
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      # ストアに出すたびに増える番号（versionCode）
+      APP_BUILD_NUMBER: ${{ github.run_number }}
+      EXPO_PUBLIC_RANKING_URL: ${{ vars.RANKING_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and test
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Generate native project
+        run: npx expo prebuild --platform android --no-install --clean
+
+      - name: Prepare release keystore
+        if: env.KEYSTORE_BASE64 != ''
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build APK and AAB
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Show signing
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then echo "リリース鍵で署名しました"; else echo "::warning::デバッグ鍵で署名しました（Google Play には提出できません）"; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rule-houkai-apk
+          path: android/app/build/outputs/apk/release/*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rule-houkai-aab
+          path: android/app/build/outputs/bundle/release/*.aab
